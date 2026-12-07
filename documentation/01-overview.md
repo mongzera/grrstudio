@@ -58,8 +58,8 @@ com.mongzera.grrstudio
 - `.grr` build outputs are flattened into `bin/`; two sources with the same
   filename in different folders overwrite each other's object file. GRR-TS
   artifacts use `bin/grrts/` to avoid colliding with `.grr` output.
-- GRR-TS does not ship the web compiler's stdlib modules, and wide source types
-  (`char`, `double`, 64-bit integers) are lowered to the bundled assembler's
-  supported VM types.
+- The bundled GRR-TS standard library (`std/*.grrts`) is read-only; copy a
+  module into the project to change it. Wide source types (`char`, `double`,
+  64-bit integers) are lowered to the bundled assembler's supported VM types.
 - `.grr.o` files are binary; opening one in the text editor produces an error
   because `EditorTab` reads files as text.

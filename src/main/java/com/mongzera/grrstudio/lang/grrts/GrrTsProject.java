@@ -1,5 +1,7 @@
 package com.mongzera.grrstudio.lang.grrts;
 
+import com.mongzera.grrstudio.stdlib.StandardLibrary;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -45,6 +47,13 @@ public final class GrrTsProject {
                         Files.readString(path, StandardCharsets.UTF_8)
                 );
             }
+        }
+
+        // Bundled modules are importable as "std/<file>.grrts" unless the
+        // project ships its own file under the same path.
+        for (Map.Entry<String, String> module
+                : StandardLibrary.sources().entrySet()) {
+            files.putIfAbsent(module.getKey(), module.getValue());
         }
 
         return files;

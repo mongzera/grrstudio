@@ -167,6 +167,9 @@ public class GrrWindow extends JFrame {
         ribbon.setOnBuild(this::buildCurrentFile);
         ribbon.setOnUpload(this::uploadCurrentFile);
         ribbon.setOnReloadDevice(this::detectDevice);
+        ribbon.setOnRestart(this::restartRuntime);
+        ribbon.setOnRestartRuntime(this::restartRuntime);
+        ribbon.setOnStdLibrary(this::showStdLibrary);
 
         // Editor operations
         ribbon.setOnSave(editor::saveCurrentFile);
@@ -212,6 +215,10 @@ public class GrrWindow extends JFrame {
                     chooser.getSelectedFile().toPath()
             );
         }
+    }
+
+    private void showStdLibrary() {
+        new StdLibraryDialog(this, editor).setVisible(true);
     }
 
     public void openFolder() {
@@ -278,6 +285,17 @@ public class GrrWindow extends JFrame {
             JOptionPane.showMessageDialog(
                     this,
                     "Open a .grr or .grrts file to build.",
+                    "Build",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+            return;
+        }
+
+        if (tab.isReadOnly()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Standard library files are read-only. Copy them \n"
+                            + "into your project to build or change them.",
                     "Build",
                     JOptionPane.INFORMATION_MESSAGE
             );
@@ -482,6 +500,45 @@ public class GrrWindow extends JFrame {
                 detectDevice();
             });
         }, "grr-upload");
+
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void restartRuntime() {
+        String port = device.getPortName();
+
+        if (!device.isConnected() || port == null) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "No device connected. Press Reload Device.",
+                    "Restart",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+            return;
+        }
+
+        console.appendLine("> restart " + port);
+        ribbon.setDeviceStatus("Restarting…");
+
+        Thread thread = new Thread(() -> {
+            String status;
+
+            try {
+                device.restart();
+                status = "Restarted";
+                console.appendLine("[restart] OK");
+            } catch (IOException e) {
+                status = "Restart failed";
+                console.appendLine("[restart] FAILED: " + e.getMessage());
+            }
+
+            String finalStatus = status;
+
+            SwingUtilities.invokeLater(() -> {
+                ribbon.setDeviceStatus(finalStatus);
+            });
+        }, "grr-restart");
 
         thread.setDaemon(true);
         thread.start();

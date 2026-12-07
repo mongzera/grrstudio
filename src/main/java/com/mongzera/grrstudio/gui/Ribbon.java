@@ -23,6 +23,9 @@ public class Ribbon extends JPanel {
     private Runnable onRun = () -> {};
     private Runnable onStop = () -> {};
     private Runnable onReloadDevice = () -> {};
+    private Runnable onRestart = () -> {};
+    private Runnable onRestartRuntime = () -> {};
+    private Runnable onStdLibrary = () -> {};
 
     private final JLabel deviceStatus =
             new JLabel("Disconnected");
@@ -44,6 +47,7 @@ public class Ribbon extends JPanel {
         menuBar.add(createFileMenu());
         menuBar.add(createEditMenu());
         menuBar.add(createBuildMenu());
+        menuBar.add(createLibraryMenu());
 
         return menuBar;
     }
@@ -141,6 +145,24 @@ public class Ribbon extends JPanel {
                 () -> onStop.run()
         ));
 
+        menu.addSeparator();
+
+        menu.add(menuItem(
+                "Restart", "control R",
+                () -> onRestart.run()
+        ));
+
+        return menu;
+    }
+
+    private JMenu createLibraryMenu() {
+        JMenu menu = new JMenu("Library");
+
+        menu.add(menuItem(
+                "Standard Library", "control shift L",
+                () -> onStdLibrary.run()
+        ));
+
         return menu;
     }
 
@@ -188,6 +210,23 @@ public class Ribbon extends JPanel {
         toolbar.add(toolButton(
                 "Stop", RibbonIcons.stop(), () -> onStop.run()
         ));
+
+        toolbar.add(toolButton(
+                "Restart", RibbonIcons.restart(), () -> onRestart.run()
+        ));
+
+        toolbar.addSeparator();
+
+        JButton stdLibrary = toolButton(
+                "Std Library", RibbonIcons.library(),
+                () -> onStdLibrary.run()
+        );
+
+        stdLibrary.setToolTipText(
+                "Browse the bundled GRRVM standard library"
+        );
+
+        toolbar.add(stdLibrary);
 
         toolbar.add(Box.createHorizontalGlue());
 
@@ -317,5 +356,19 @@ public class Ribbon extends JPanel {
 
     public void setOnReloadDevice(Runnable callback) {
         onReloadDevice = callback;
+    }
+
+    public void setOnRestart(Runnable callback) {
+        onRestart = callback;
+        onRestartRuntime = callback;
+    }
+
+    public void setOnRestartRuntime(Runnable callback) {
+        onRestartRuntime = callback;
+        onRestart = callback;
+    }
+
+    public void setOnStdLibrary(Runnable callback) {
+        onStdLibrary = callback;
     }
 }

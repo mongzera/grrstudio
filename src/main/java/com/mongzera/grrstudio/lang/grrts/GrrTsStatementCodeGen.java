@@ -1,11 +1,13 @@
 package com.mongzera.grrstudio.lang.grrts;
 
 import com.mongzera.grrstudio.lang.grrts.GrrTsAst.*;
+import com.mongzera.grrstudio.lang.grrts.GrrTsModel.EmittedAsmLine;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.FlattenedStructLeaf;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.FunctionSignature;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.GlobalDataDeclaration;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.GrrTsOptions;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.HeapAllocationInfo;
+import com.mongzera.grrstudio.lang.grrts.GrrTsModel.LocalSlotAllocation;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.LocalVariableSymbol;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.LoopContext;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.ResolvedStructDef;
@@ -33,6 +35,7 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         labelCounter = 0;
         loopStack = new ArrayList<>();
         scopes = new ArrayList<>();
+        heapArrayScopes = new ArrayList<>();
         subroutineLines.put("_global", new ArrayList<>());
 
         pushScope();
@@ -44,8 +47,107 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         int line = statements.isEmpty()
                 ? 1
                 : statements.get(statements.size() - 1).line();
-        emit("HALT", line, "terminate program");
         popScope();
+        optimizeGlobalArrayTemporaries();
+        emit("HALT", line, "terminate program");
+    }
+
+    /**
+     * A top-level heap array that is declared, passed to a call immediately,
+     * and then freed at scope exit does not need a frame slot: the value can
+     * stay on the stack. Replaces {@code STORE_L n; LOAD_L n; CALL ...} with
+     * {@code DUP; CALL ...} and drops the reload before the scope-exit
+     * {@code H_FREE}. Only slots with exactly one store and the two expected
+     * loads are rewritten, and no control flow may sit between them.
+     */
+    private void optimizeGlobalArrayTemporaries() {
+        List<EmittedAsmLine> lines = subroutineLines.get("_global");
+
+        if (lines == null || lines.size() < 3) return;
+
+        for (int i = 1; i + 2 < lines.size(); i++) {
+            if (lines.get(i).isCommentOrDirective) continue;
+
+            String store = instructionText(lines.get(i));
+
+            if (!store.startsWith("STORE_L ")) continue;
+
+            String slot = store.substring("STORE_L ".length()).trim();
+            String load = "LOAD_L " + slot;
+
+            if (lines.get(i + 1).isCommentOrDirective
+                    || !instructionText(lines.get(i + 1)).equals(load)
+                    || lines.get(i + 2).isCommentOrDirective
+                    || !instructionText(lines.get(i + 2))
+                    .startsWith("CALL ")) {
+                continue;
+            }
+
+            if (lines.get(i - 1).isCommentOrDirective
+                    && lines.get(i - 1).text.trim().startsWith(".")) {
+                continue;
+            }
+
+            int loads = 0;
+            int stores = 0;
+            int freeLoad = -1;
+
+            for (int j = 0; j < lines.size(); j++) {
+                String op = instructionText(lines.get(j));
+
+                if (op.equals(load)) loads++;
+                else if (op.equals(store)) stores++;
+
+                if (j != i + 1 && op.equals(load)
+                        && j + 1 < lines.size()
+                        && instructionText(lines.get(j + 1))
+                        .startsWith("H_FREE")) {
+                    freeLoad = j;
+                }
+            }
+
+            if (stores != 1 || loads != 2 || freeLoad < 0) continue;
+            if (hasControlFlow(lines, i + 3, freeLoad)) continue;
+
+            lines.get(i).text = "    DUP";
+            lines.get(i).isCommentOrDirective = false;
+            lines.remove(freeLoad);
+            lines.remove(i + 1);
+        }
+    }
+
+    private static boolean hasControlFlow(
+            List<EmittedAsmLine> lines,
+            int from,
+            int to
+    ) {
+        for (int i = from; i < to; i++) {
+            EmittedAsmLine line = lines.get(i);
+
+            if (line.isCommentOrDirective) {
+                if (line.text.trim().startsWith(".")) return true;
+                continue;
+            }
+
+            String op = instructionText(line);
+
+            if (op.startsWith("JUMP") || op.startsWith("JZ")
+                    || op.startsWith("JNZ") || op.equals("RET")
+                    || op.equals("HALT")) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static String instructionText(EmittedAsmLine line) {
+        String text = line.text;
+        int comment = text.indexOf(';');
+
+        if (comment >= 0) text = text.substring(0, comment);
+
+        return text.trim();
     }
 
     protected void compileFunction(FunctionDecl function) {
@@ -72,31 +174,87 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         labelCounter = 0;
         loopStack = new ArrayList<>();
         scopes = new ArrayList<>();
+        heapArrayScopes = new ArrayList<>();
         subroutineLines.put(subroutineName, new ArrayList<>());
 
         pushScope();
 
         List<LocalVariableSymbol> params = new ArrayList<>();
+        List<int[]> hiddenDimensionIndices = new ArrayList<>();
 
         for (FunctionParam param : function.params()) {
+            int brackets = getArrayDimensionsCount(param.typeName());
+            int[] hidden = hiddenArrayDimensions(param);
             int[] dimensions = null;
 
-            if (param.arrayDimensions() != null
-                    && !param.arrayDimensions().isEmpty()) {
-                dimensions = new int[param.arrayDimensions().size()];
+            hiddenDimensionIndices.add(hidden);
 
-                for (int d = 0; d < dimensions.length; d++) {
-                    Expr dimension = param.arrayDimensions().get(d);
-                    dimensions[d] = dimension instanceof IntLiteral literal
-                            ? (int) Math.max(1, literal.value())
-                            : 1;
+            if (brackets > 1
+                    || (param.arrayDimensions() != null
+                    && !param.arrayDimensions().isEmpty())) {
+                dimensions = new int[brackets];
+
+                List<Expr> declared = param.arrayDimensions();
+
+                if (declared != null && !declared.isEmpty()) {
+                    if (declared.size() != brackets) {
+                        error(
+                                "GRR-HEAP-513",
+                                "Incomplete Array Dimension Sizes",
+                                "Parameter '" + param.name() + "' declares "
+                                        + declared.size() + " dimension size(s)"
+                                        + " for a " + brackets
+                                        + "-dimensional type.",
+                                "A partially sized array type cannot be "
+                                        + "aligned with its dimensions, so the "
+                                        + "missing sizes are passed from the "
+                                        + "call site instead.",
+                                "Declare every inner dimension, e.g. "
+                                        + "'float[2][3]', or leave the type "
+                                        + "unsized, e.g. 'float[][]'.",
+                                param.line(),
+                                param.column()
+                        );
+                    } else {
+                        for (int d = 0; d < brackets; d++) {
+                            Expr dimension = declared.get(d);
+
+                            if (dimension instanceof IntLiteral literal) {
+                                dimensions[d] = (int) Math.max(
+                                        1, literal.value()
+                                );
+                            } else {
+                                error(
+                                        "GRR-HEAP-513",
+                                        "Non-Constant Array Dimension Size",
+                                        "Dimension " + d + " of parameter '"
+                                                + param.name() + "' is not an "
+                                                + "integer literal.",
+                                        "Compile-time dimensions are used "
+                                                + "as Horner strides directly; "
+                                                + "variable sizes have to come "
+                                                + "from the call site.",
+                                        "Use an integer literal, or make "
+                                                + "the dimension unsized so "
+                                                + "it is passed at the call.",
+                                        dimension.line(),
+                                        dimension.column()
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
-            int total = 1;
+            Integer total = dimensions == null ? null : 1;
 
             if (dimensions != null) {
                 for (int dimension : dimensions) {
+                    if (dimension <= 0) {
+                        total = null;
+                        break;
+                    }
+
                     total *= dimension;
                 }
             }
@@ -106,11 +264,54 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
                     param.typeName(),
                     false,
                     true,
-                    dimensions != null ? total : null,
+                    total,
                     param.line(),
                     param.column(),
                     dimensions
             ));
+        }
+
+        // Unsized dimensions arrive as hidden arguments after the declared
+        // ones. Reserve one frame slot per stride and remember where it lives.
+        for (int i = 0; i < params.size(); i++) {
+            int[] hidden = hiddenDimensionIndices.get(i);
+
+            if (hidden.length == 0) continue;
+
+            LocalVariableSymbol symbol = params.get(i);
+            int dimensionCount = symbol.arrayDimensions != null
+                    ? symbol.arrayDimensions.length
+                    : hidden[hidden.length - 1] + 1;
+            int[] slots = new int[dimensionCount];
+
+            java.util.Arrays.fill(slots, -1);
+
+            for (int dimension : hidden) {
+                slots[dimension] = nextLocalSlot++;
+                nextByteOffset += 4;
+            }
+
+            symbol.arrayDimensionSlots = slots;
+        }
+
+        for (int i = params.size() - 1; i >= 0; i--) {
+            LocalVariableSymbol symbol = params.get(i);
+
+            if (symbol.arrayDimensionSlots == null) continue;
+
+            for (int dimension = symbol.arrayDimensionSlots.length - 1;
+                 dimension >= 1; dimension--) {
+                int slot = symbol.arrayDimensionSlots[dimension];
+
+                if (slot < 0) continue;
+
+                emit(
+                        "STORE_L " + slot,
+                        function.line(),
+                        "bind hidden dimension " + dimension
+                                + " of " + symbol.name + " -> L" + slot
+                );
+            }
         }
 
         for (int i = params.size() - 1; i >= 0; i--) {
@@ -153,6 +354,8 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         }
 
         if (!endsWithReturn) {
+            flushCurrentScopeHeapFrees();
+
             if (!function.returnType().equals("void")) {
                 error(
                         "GRR-FN-323",
@@ -179,6 +382,9 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
 
             emit("RET", function.line(),
                     "return from " + subroutineName);
+        } else {
+            // The explicit return already emitted frees for live arrays.
+            discardCurrentScopeHeapArrays();
         }
 
         popScope();
@@ -289,7 +495,8 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
 
         if (declaration.isConst()
                 && declaration.initializer() == null
-                && declaration.arraySizeExpr() == null) {
+                && declaration.arraySizeExpr() == null
+                && !isArrayType(declaration.typeName())) {
             error(
                     "GRR-MEM-402",
                     "Uninitialized Constant",
@@ -609,43 +816,180 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
 
         int totalSlots = dimensions.stream()
                 .reduce(1, (a, b) -> a * b);
-        int knownLength = totalSlots;
 
-        if (currentSubroutine.equals("_global")) {
-            boolean isModule = declaration.name().contains(".")
-                    || (declaration.sourceFile() != null
-                    && !declaration.sourceFile().equals(currentFile));
-            String module = declaration.name().contains(".")
-                    ? declaration.name().split("\\.")[0]
-                    : (declaration.sourceFile() != null
-                    ? GrrTsImportResolver.deriveAliasFromPath(
-                    declaration.sourceFile())
-                    : "");
-            String varName = declaration.name().contains(".")
-                    ? declaration.name().substring(
-                    declaration.name().indexOf('.') + 1)
-                    : declaration.name();
-            String sectionName = isModule
-                    ? (declaration.isConst()
-                    ? ":=_const_" + module
-                    : ":=_" + module)
-                    : (declaration.isConst() ? ":=_const_data" : ":=_data");
-            String dataSubName = sectionName.replaceFirst("^:=", "");
-            String asmSymbolName = dataSubName + "." + varName;
+        if (declaration.initializer() instanceof ArrayLiteral literal) {
+            validateArrayLiteralDimensions(
+                    declaration, literal, dimensions, 0
+            );
+        }
 
+        if (declaration.isConst()) {
+            compileConstArrayDecl(
+                    declaration, baseElementType, dimensions, totalSlots
+            );
+            return;
+        }
+
+        if (currentSubroutine.equals("_global")
+                && isStaticArrayInitializer(
+                        declaration.initializer())) {
+            compileGlobalStaticArrayDecl(
+                    declaration, baseElementType, dimensions, totalSlots
+            );
+            return;
+        }
+
+        compileLocalHeapArrayDecl(
+                declaration, baseElementType, dimensions, totalSlots
+        );
+    }
+
+    /**
+     * Checks that nested array literals fit the declared shape. A literal may
+     * be shorter than a dimension (the remaining slots are zero-filled), but a
+     * row wider than its dimension would be reinterpreted by Horner indexing
+     * as elements from later rows.
+     */
+    private void validateArrayLiteralDimensions(
+            VarDecl declaration,
+            Expr expr,
+            List<Integer> dimensions,
+            int depth
+    ) {
+        if (depth >= dimensions.size()) return;
+        if (!(expr instanceof ArrayLiteral literal)) return;
+
+        int expected = dimensions.get(depth);
+
+        if (literal.elements().size() > expected) {
+            error(
+                    "GRR-HEAP-515",
+                    "Array Literal Exceeds Declared Dimension",
+                    "Row at depth " + depth + " has "
+                            + literal.elements().size()
+                            + " element(s), but '" + declaration.name()
+                            + "' declares a size of " + expected
+                            + " for that dimension.",
+                    "The literal would be flattened and indexed with "
+                            + "strides from the declared dimensions, so "
+                            + "elements would move to the wrong row.",
+                    "Declare '" + declaration.name() + "' with the shape "
+                            + "of its literal, or resize the literal. Current "
+                            + "dimensions: " + joinDimensions(dimensions)
+                            + ".",
+                    literal.line(),
+                    literal.column()
+            );
+            return;
+        }
+
+        if (depth + 1 < dimensions.size()) {
+            for (Expr element : literal.elements()) {
+                validateArrayLiteralDimensions(
+                        declaration, element, dimensions, depth + 1
+                );
+            }
+        }
+    }
+
+    /**
+     * Constant arrays are compile-time data. They are emitted into the module's
+     * :=_const_&lt;module&gt; data section (globally, or hoisted there for locals so
+     * the local slot only holds the static address). Contents are flattened
+     * with Horner's method, matching the heap index computation.
+     */
+    private void compileConstArrayDecl(
+            VarDecl declaration,
+            String baseElementType,
+            List<Integer> dimensions,
+            int totalSlots
+    ) {
+        if (!isStaticArrayInitializer(declaration.initializer())) {
+            error(
+                    "GRR-HEAP-511",
+                    "Constant Array Requires Literal Data",
+                    "Constant array '" + declaration.name()
+                            + "' must be initialized with an array literal "
+                            + "of literal values.",
+                    "Constant arrays are emitted into the "
+                            + ":=_const_<module> data section at compile "
+                            + "time, so their contents must be known "
+                            + "statically.",
+                    "Use literal elements such as '[1, 2, 3]', or declare "
+                            + "the array with 'let' to allocate it on the "
+                            + "heap.",
+                    declaration.line(),
+                    declaration.column()
+            );
+            return;
+        }
+
+        if (declaration.initializer() == null
+                && declaration.arraySizeExpr() == null
+                && (declaration.arrayDimensions() == null
+                || declaration.arrayDimensions().isEmpty())) {
+            error(
+                    "GRR-HEAP-503",
+                    "Missing Array Size or Initializer",
+                    "Array declaration 'const " + declaration.name()
+                            + " : " + declaration.typeName()
+                            + "' requires either a slot count or an "
+                            + "initializer.",
+                    "Without a slot count or initializer, the compiler "
+                            + "cannot know how many slots the constant data "
+                            + "section holds.",
+                    "Specify a fixed length or provide an array literal.",
+                    declaration.line(),
+                    declaration.column()
+            );
+            return;
+        }
+
+        validateStaticArrayLiteral(
+                declaration, baseElementType, dimensions, totalSlots
+        );
+
+        String sectionName = arraySectionName(declaration, true);
+        String dataSubName = sectionName.replaceFirst("^:=", "");
+        boolean isGlobal = currentSubroutine.equals("_global");
+        String varName = isGlobal
+                ? arrayDataVarName(declaration)
+                : uniqueConstArrayVarName(
+                        sectionName,
+                        currentSubroutine + "_" + declaration.name()
+                );
+        String asmSymbolName = dataSubName + "." + varName;
+
+        globalDataDeclarations.add(new GlobalDataDeclaration(
+                sectionName,
+                varName,
+                asmSymbolName,
+                GrrTsTypes.vmType(baseElementType),
+                true,
+                formatGlobalArrayInitializer(
+                        declaration.initializer(),
+                        baseElementType,
+                        dimensions,
+                        totalSlots
+                ),
+                declaration.line()
+        ));
+
+        if (isGlobal) {
             TopLevelSymbol info = new TopLevelSymbol();
             info.name = declaration.name();
             info.asmSymbolName = asmSymbolName;
             info.sectionName = sectionName;
             info.typeName = declaration.typeName();
-            info.isConst = declaration.isConst();
+            info.isConst = true;
             info.isExported = declaration.isExported();
             info.slotInGlobal = -1;
             info.isArray = true;
+            info.isHeapPointer = false;
             info.arrayDimensions = dimensions.stream()
                     .mapToInt(Integer::intValue)
                     .toArray();
-            info.knownArrayLength = knownLength;
+            info.knownArrayLength = totalSlots;
             info.line = declaration.line();
             info.sourceFile = declaration.sourceFile();
 
@@ -655,106 +999,116 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
             if (!varName.equals(declaration.name())) {
                 topLevelSymbols.put(varName, info);
             }
-
-            if (declaration.initializer() instanceof ArrayLiteral literal) {
-                List<GrrTsTypeSystem.FlatItem> flattened =
-                        flattenArrayLiteral(literal, dimensions, List.of());
-
-                if (flattened.size() > knownLength) {
-                    error(
-                            "GRR-HEAP-502",
-                            "Array Literal Exceeds Capacity",
-                            "Array literal has " + flattened.size()
-                                    + " elements, exceeding declared capacity "
-                                    + knownLength + " of '"
-                                    + declaration.name() + "'.",
-                            "The declaration allocates " + knownLength
-                                    + " slots, so extra elements would "
-                                    + "overflow the allocation.",
-                            "Increase the array capacity or remove extra "
-                                    + "elements.",
-                            declaration.line(),
-                            declaration.column()
-                    );
-                }
-
-                for (GrrTsTypeSystem.FlatItem item : flattened) {
-                    if (item.expr() instanceof StringLiteral
-                            && !baseElementType.equals("char")) {
-                        checkTypeCompatibility(
-                                baseElementType,
-                                "string",
-                                item.expr(),
-                                "Array element expects '" + baseElementType
-                                        + "', got 'string'"
-                        );
-                    } else if (item.expr() instanceof FloatLiteral
-                            && isIntegerType(baseElementType)) {
-                        checkTypeCompatibility(
-                                baseElementType,
-                                "float",
-                                item.expr(),
-                                "Array element expects '" + baseElementType
-                                        + "', got 'float'"
-                        );
-                    }
-
-                    validateLiteralBounds(baseElementType, item.expr());
-                }
-
-                String valueString = formatGlobalArrayInitializer(
-                        literal, baseElementType, dimensions, totalSlots
-                );
-
-                globalDataDeclarations.add(new GlobalDataDeclaration(
-                        sectionName,
-                        varName,
-                        asmSymbolName,
-                        GrrTsTypes.vmType(baseElementType),
-                        declaration.isConst(),
-                        valueString,
-                        declaration.line()
-                ));
-                return;
-            }
-
-            if (declaration.initializer() == null) {
-                if (declaration.arraySizeExpr() == null
-                        && (declaration.arrayDimensions() == null
-                        || declaration.arrayDimensions().isEmpty())) {
-                    error(
-                            "GRR-HEAP-503",
-                            "Missing Array Size or Initializer",
-                            "Array declaration 'let " + declaration.name()
-                                    + " : " + declaration.typeName()
-                                    + "' requires either a slot count or an "
-                                    + "initializer.",
-                            "Without a slot count or initializer, the "
-                                    + "compiler cannot know how many slots to "
-                                    + "allocate.",
-                            "Specify a fixed length or provide an array "
-                                    + "literal.",
-                            declaration.line(),
-                            declaration.column()
-                    );
-                }
-
-                String valueString = formatGlobalArrayInitializer(
-                        null, baseElementType, dimensions, totalSlots
-                );
-
-                globalDataDeclarations.add(new GlobalDataDeclaration(
-                        sectionName,
-                        varName,
-                        asmSymbolName,
-                        GrrTsTypes.vmType(baseElementType),
-                        declaration.isConst(),
-                        valueString,
-                        declaration.line()
-                ));
-                return;
-            }
+            return;
         }
+
+        LocalVariableSymbol symbol = allocateVariable(
+                declaration.name(),
+                declaration.typeName(),
+                true,
+                false,
+                totalSlots,
+                declaration.line(),
+                declaration.column(),
+                dimensions.stream().mapToInt(Integer::intValue).toArray()
+        );
+        symbol.isHeapPointer = false;
+
+        emit("PUSH_ADDR " + asmSymbolName, declaration.line(),
+                "push const array data " + asmSymbolName);
+        emit("STORE_L " + symbol.baseSlot, declaration.line(),
+                "bind const array " + declaration.name() + " -> L"
+                        + symbol.baseSlot);
+    }
+
+    /**
+     * Top-level mutable arrays with a compile-time literal (or no initializer)
+     * are static data in the module's :=&lt;module&gt; section. The symbol is the
+     * array's base address (PUSH_ADDR), like a constant array, but the section
+     * stays writable so elements can still be assigned later.
+     */
+    private void compileGlobalStaticArrayDecl(
+            VarDecl declaration,
+            String baseElementType,
+            List<Integer> dimensions,
+            int totalSlots
+    ) {
+        if (declaration.initializer() == null
+                && declaration.arraySizeExpr() == null
+                && (declaration.arrayDimensions() == null
+                || declaration.arrayDimensions().isEmpty())) {
+            error(
+                    "GRR-HEAP-503",
+                    "Missing Array Size or Initializer",
+                    "Array declaration 'let " + declaration.name()
+                            + " : " + declaration.typeName()
+                            + "' requires either a slot count or an "
+                            + "initializer.",
+                    "Without a slot count or initializer, the compiler "
+                            + "cannot know how many slots the data section "
+                            + "holds.",
+                    "Specify a fixed length or provide an array literal.",
+                    declaration.line(),
+                    declaration.column()
+            );
+        }
+
+        String sectionName = arraySectionName(declaration, false);
+        String dataSubName = sectionName.replaceFirst("^:=", "");
+        String varName = arrayDataVarName(declaration);
+        String asmSymbolName = dataSubName + "." + varName;
+
+        TopLevelSymbol info = new TopLevelSymbol();
+        info.name = declaration.name();
+        info.asmSymbolName = asmSymbolName;
+        info.sectionName = sectionName;
+        info.typeName = declaration.typeName();
+        info.isConst = false;
+        info.isExported = declaration.isExported();
+        info.slotInGlobal = -1;
+        info.isArray = true;
+        info.isHeapPointer = false;
+        info.arrayDimensions = dimensions.stream()
+                .mapToInt(Integer::intValue)
+                .toArray();
+        info.knownArrayLength = totalSlots;
+        info.line = declaration.line();
+        info.sourceFile = declaration.sourceFile();
+
+        topLevelSymbols.put(declaration.name(), info);
+        topLevelSymbols.put(asmSymbolName, info);
+
+        if (!varName.equals(declaration.name())) {
+            topLevelSymbols.put(varName, info);
+        }
+
+        validateStaticArrayLiteral(
+                declaration, baseElementType, dimensions, totalSlots
+        );
+
+        globalDataDeclarations.add(new GlobalDataDeclaration(
+                sectionName,
+                varName,
+                asmSymbolName,
+                GrrTsTypes.vmType(baseElementType),
+                false,
+                formatGlobalArrayInitializer(
+                        declaration.initializer(),
+                        baseElementType,
+                        dimensions,
+                        totalSlots
+                ),
+                declaration.line()
+        ));
+    }
+
+    private void compileLocalHeapArrayDecl(
+            VarDecl declaration,
+            String baseElementType,
+            List<Integer> dimensions,
+            int totalSlots
+    ) {
+        int knownLength = totalSlots;
 
         LocalVariableSymbol symbol = allocateVariable(
                 declaration.name(),
@@ -766,6 +1120,8 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
                 declaration.column(),
                 dimensions.stream().mapToInt(Integer::intValue).toArray()
         );
+        symbol.isHeapPointer = true;
+        registerHeapArray(symbol);
 
         HeapAllocationInfo heap = new HeapAllocationInfo();
         heap.subroutine = currentSubroutine;
@@ -846,26 +1202,6 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         }
 
         if (declaration.initializer() == null) {
-            if (declaration.arraySizeExpr() == null
-                    && (declaration.arrayDimensions() == null
-                    || declaration.arrayDimensions().isEmpty())) {
-                error(
-                        "GRR-HEAP-503",
-                        "Missing Array Size or Initializer",
-                        "Array declaration 'let " + declaration.name()
-                                + " : " + declaration.typeName()
-                                + "' requires either a slot count or an "
-                                + "initializer.",
-                        "Without a slot count or initializer, the compiler "
-                                + "cannot know how many slots to push before "
-                                + "H_ALLOC.",
-                        "Specify a fixed length or provide an array "
-                                + "literal.",
-                        declaration.line(),
-                        declaration.column()
-                );
-            }
-
             emit("PUSH " + Math.max(1, knownLength), declaration.line(),
                     "nslots for " + declaration.name() + " ("
                             + joinDimensions(dimensions) + " 1D flat)");
@@ -882,30 +1218,6 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
             emit("STORE_L " + symbol.baseSlot, declaration.line(),
                     "store heap reference " + declaration.name() + " -> L"
                             + symbol.baseSlot);
-
-            if (currentSubroutine.equals("_global")) {
-                TopLevelSymbol top = topLevelSymbols.get(declaration.name());
-
-                if (top != null) {
-                    emit("LOAD_L " + symbol.baseSlot, declaration.line(),
-                            null);
-                    emit("STORE " + top.asmSymbolName, declaration.line(),
-                            "store global array ref " + top.asmSymbolName);
-
-                    String varNameOnly = top.name.contains(".")
-                            ? top.name.substring(top.name.indexOf('.') + 1)
-                            : top.name;
-                    globalDataDeclarations.add(new GlobalDataDeclaration(
-                            top.sectionName,
-                            varNameOnly,
-                            top.asmSymbolName,
-                            "int32",
-                            false,
-                            "0",
-                            declaration.line()
-                    ));
-                }
-            }
             return;
         }
 
@@ -923,6 +1235,150 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         emit("STORE_L " + symbol.baseSlot, declaration.line(),
                 "store heap reference " + declaration.name() + " -> L"
                         + symbol.baseSlot);
+    }
+
+    /**
+     * Top-level arrays with a compile-time literal (or no initializer) are
+     * emitted as static data in the module data section. A dynamic initializer
+     * such as a call, {@code new}, or another variable is an address owned by
+     * the calling scope, so it is kept in a {@code _global} frame slot and
+     * freed with that scope instead of being written into static data.
+     */
+    private static boolean isStaticArrayInitializer(Expr expr) {
+        if (expr == null) return true;
+
+        if (expr instanceof ArrayLiteral literal) {
+            for (Expr element : literal.elements()) {
+                if (!isStaticArrayInitializer(element)) return false;
+            }
+
+            return true;
+        }
+
+        return expr instanceof IntLiteral
+                || expr instanceof FloatLiteral
+                || expr instanceof CharLiteral
+                || expr instanceof BoolLiteral
+                || expr instanceof StringLiteral
+                || (expr instanceof UnaryExpr unary
+                && (unary.operator().equals("-")
+                || unary.operator().equals("+"))
+                && (unary.operand() instanceof IntLiteral
+                || unary.operand() instanceof FloatLiteral));
+    }
+
+    private void validateStaticArrayLiteral(
+            VarDecl declaration,
+            String baseElementType,
+            List<Integer> dimensions,
+            int totalSlots
+    ) {
+        if (!(declaration.initializer() instanceof ArrayLiteral literal)) {
+            return;
+        }
+
+        List<GrrTsTypeSystem.FlatItem> flattened =
+                flattenArrayLiteral(literal, dimensions, List.of());
+
+        if (flattened.size() > totalSlots) {
+            error(
+                    "GRR-HEAP-502",
+                    "Array Literal Exceeds Capacity",
+                    "Array literal has " + flattened.size()
+                            + " elements, exceeding declared capacity "
+                            + totalSlots + " of '" + declaration.name()
+                            + "'.",
+                    "The constant data section holds " + totalSlots
+                            + " slots for this array.",
+                    "Increase the array capacity or remove extra "
+                            + "elements.",
+                    declaration.line(),
+                    declaration.column()
+            );
+        }
+
+        for (GrrTsTypeSystem.FlatItem item : flattened) {
+            if (item.expr() instanceof StringLiteral
+                    && !baseElementType.equals("char")) {
+                checkTypeCompatibility(
+                        baseElementType,
+                        "string",
+                        item.expr(),
+                        "Array element expects '" + baseElementType
+                                + "', got 'string'"
+                );
+            } else if (item.expr() instanceof FloatLiteral
+                    && isIntegerType(baseElementType)) {
+                checkTypeCompatibility(
+                        baseElementType,
+                        "float",
+                        item.expr(),
+                        "Array element expects '" + baseElementType
+                                + "', got 'float'"
+                );
+            }
+
+            validateLiteralBounds(baseElementType, item.expr());
+        }
+    }
+
+    private String arraySectionName(VarDecl declaration, boolean constant) {
+        String module = arrayModule(declaration);
+
+        if (module.isEmpty()) {
+            return constant ? ":=_const_data" : ":=_data";
+        }
+
+        return (constant ? ":=_const_" : ":=") + module;
+    }
+
+    private String arrayModule(VarDecl declaration) {
+        if (declaration.name().contains(".")) {
+            return declaration.name().split("\\.")[0];
+        }
+
+        String file = declaration.sourceFile() != null
+                ? declaration.sourceFile()
+                : currentFile;
+
+        if (file == null || file.equals(entryFile)) {
+            return "";
+        }
+
+        String alias = GrrTsImportResolver.deriveAliasFromPath(file);
+        return alias == null ? "" : alias;
+    }
+
+    private static String arrayDataVarName(VarDecl declaration) {
+        return declaration.name().contains(".")
+                ? declaration.name().substring(
+                declaration.name().indexOf('.') + 1)
+                : declaration.name();
+    }
+
+    private String uniqueConstArrayVarName(
+            String sectionName,
+            String preferred
+    ) {
+        String candidate = preferred;
+        int suffix = 2;
+
+        while (hasDataDeclaration(sectionName, candidate)) {
+            candidate = preferred + "_" + suffix++;
+        }
+
+        return candidate;
+    }
+
+    private boolean hasDataDeclaration(String sectionName, String varName) {
+        for (GlobalDataDeclaration declaration : globalDataDeclarations) {
+            if (declaration.sectionName.equals(sectionName)
+                    && declaration.varName.equals(varName)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static String joinDimensions(List<Integer> dimensions) {
@@ -1089,10 +1545,17 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
 
                     if (symbol != null && symbol.isGlobal
                             && symbol.asmSymbolName != null) {
-                        emit("PUSH_ADDR " + symbol.asmSymbolName,
-                                item.expr().line(),
-                                "push global array addr "
-                                        + resolved.label());
+                        if (symbol.isHeapPointer) {
+                            emit("LOAD " + symbol.asmSymbolName,
+                                    item.expr().line(),
+                                    "load global heap ref "
+                                            + resolved.label());
+                        } else {
+                            emit("PUSH_ADDR " + symbol.asmSymbolName,
+                                    item.expr().line(),
+                                    "push global array addr "
+                                            + resolved.label());
+                        }
                     } else {
                         emit("LOAD_L " + resolved.slotIndex(),
                                 item.expr().line(),
@@ -1108,6 +1571,21 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
                     emit("H_STORE", item.expr().line(),
                             resolved.label() + "[]");
                 }
+                return;
+            }
+
+            LocalVariableSymbol target = resolveArraySymbol(
+                    new Identifier(
+                            resolved.label(),
+                            statement.line(),
+                            statement.column()
+                    )
+            );
+
+            if (target != null && target.isGlobal
+                    && target.asmSymbolName != null
+                    && !target.isHeapPointer) {
+                compileStaticArrayCopy(statement, resolved, target);
                 return;
             }
         }
@@ -1232,6 +1710,93 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         }
     }
 
+    /**
+     * A top-level array with static storage cannot be rebound to another heap
+     * pointer, so a whole-array assignment copies the source elements into the
+     * destination slots instead of storing a pointer over the first element.
+     */
+    private void compileStaticArrayCopy(
+            AssignStmt statement,
+            ResolvedLValue resolved,
+            LocalVariableSymbol target
+    ) {
+        String valueType = compileExpression(
+                statement.value(), resolved.typeName()
+        );
+        checkTypeCompatibility(
+                resolved.typeName(),
+                valueType,
+                statement.value(),
+                "Type mismatch: cannot assign '" + valueType
+                        + "' to '" + resolved.label() + " : "
+                        + resolved.typeName() + "'"
+        );
+
+        int length = target.knownArrayLength != null
+                ? target.knownArrayLength
+                : 1;
+        int tempSlot = allocateAnonymousArraySlot(statement.line());
+
+        emit("STORE_L " + tempSlot, statement.line(),
+                "save array source for " + resolved.label());
+
+        for (int index = 0; index < length; index++) {
+            emit("LOAD_L " + tempSlot, statement.line(),
+                    "load array source for " + resolved.label());
+
+            if (index > 0) {
+                emit("PUSH " + index, statement.line(), null);
+                emit("ADD", statement.line(), null);
+            }
+
+            emit("H_LOAD", statement.line(),
+                    resolved.label() + " source element " + index);
+
+            emit("PUSH_ADDR " + target.asmSymbolName, statement.line(),
+                    "push destination array addr " + resolved.label());
+
+            if (index > 0) {
+                emit("PUSH " + index, statement.line(), null);
+                emit("ADD", statement.line(), null);
+            }
+
+            emit("H_STORE", statement.line(),
+                    resolved.label() + "[]");
+        }
+
+        if (statement.value() instanceof CallExpr
+                || statement.value() instanceof NewArrayExpr) {
+            emit("LOAD_L " + tempSlot, statement.line(),
+                    "load copied array source for release");
+            emit("H_FREE", statement.line(),
+                    "free array source of copied assignment");
+        }
+    }
+
+    private int allocateAnonymousArraySlot(int line) {
+        int tempSlot = nextLocalSlot++;
+        nextByteOffset += 4;
+
+        LocalSlotAllocation allocation = new LocalSlotAllocation(
+                tempSlot,
+                currentSubroutine,
+                "__arr_tmp_" + tempSlot,
+                "__arr_tmp_" + tempSlot + " (heap ref)",
+                tempSlot,
+                0,
+                nextByteOffset - 4,
+                "int32",
+                "int32[]",
+                false,
+                false,
+                line
+        );
+        allocation.isHeapRef = true;
+        localAllocations.add(allocation);
+
+        return tempSlot;
+    }
+
     private static String compoundMnemonic(String operator) {
         return switch (operator) {
             case "+=" -> "ADD";
@@ -1313,7 +1878,9 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         emit("JZ ." + endLabel, statement.line(),
                 "exit while loop if 0");
 
-        loopStack.add(new LoopContext(endLabel, startLabel));
+        loopStack.add(new LoopContext(
+                endLabel, startLabel, heapArrayScopes.size()
+        ));
         compileStatement(statement.body());
         loopStack.remove(loopStack.size() - 1);
 
@@ -1328,7 +1895,9 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         String endLabel = newLocalLabel("do_end");
 
         emitLabel(bodyLabel, statement.line(), "do-while body");
-        loopStack.add(new LoopContext(endLabel, conditionLabel));
+        loopStack.add(new LoopContext(
+                endLabel, conditionLabel, heapArrayScopes.size()
+        ));
         compileStatement(statement.body());
         loopStack.remove(loopStack.size() - 1);
 
@@ -1395,7 +1964,9 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
                     "exit for loop if 0");
         }
 
-        loopStack.add(new LoopContext(endLabel, stepLabel));
+        loopStack.add(new LoopContext(
+                endLabel, stepLabel, heapArrayScopes.size()
+        ));
         compileStatement(statement.body());
         loopStack.remove(loopStack.size() - 1);
 
@@ -1454,6 +2025,7 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
                 );
             }
 
+            emitLiveHeapFrees(null);
             emit("RET", statement.line(),
                     "return from " + currentSubroutine);
         } else {
@@ -1486,10 +2058,24 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
                 );
             }
 
+            emitLiveHeapFrees(returnedArraySymbol(statement.value()));
             emit("RET", statement.line(),
                     "return " + currentReturnType + " from "
                             + currentSubroutine);
         }
+    }
+
+    private LocalVariableSymbol returnedArraySymbol(Expr expr) {
+        Expr current = expr;
+
+        while (current instanceof CastExpr cast) {
+            current = cast.expression();
+        }
+
+        if (!(current instanceof Identifier identifier)) return null;
+
+        LocalVariableSymbol symbol = lookupVariable(identifier.name());
+        return symbol != null && symbol.isHeapPointer ? symbol : null;
     }
 
     protected void compileBreakStmt(BreakStmt statement) {
@@ -1508,6 +2094,7 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         }
 
         LoopContext loop = loopStack.get(loopStack.size() - 1);
+        emitHeapFreesAboveScopeDepth(loop.heapScopeDepth());
         emit("JUMP ." + loop.breakLabel(), statement.line(),
                 "break out of loop");
     }
@@ -1529,6 +2116,7 @@ public class GrrTsStatementCodeGen extends GrrTsExpressionCodeGen {
         }
 
         LoopContext loop = loopStack.get(loopStack.size() - 1);
+        emitHeapFreesAboveScopeDepth(loop.heapScopeDepth());
         emit("JUMP ." + loop.continueLabel(), statement.line(),
                 "continue to next loop iteration");
     }

@@ -23,14 +23,20 @@ public class EditorTab extends JPanel {
     }
 
     private final RSyntaxTextArea textArea;
+    private final boolean readOnly;
     private Path filePath;
 
     private String savedContent;
 
     public EditorTab(Path filePath) throws IOException {
+        this(filePath, false);
+    }
+
+    public EditorTab(Path filePath, boolean readOnly) throws IOException {
         super(new BorderLayout());
 
         this.filePath = filePath;
+        this.readOnly = readOnly;
         this.savedContent = Files.readString(filePath);
 
         textArea = new RSyntaxTextArea();
@@ -62,6 +68,13 @@ public class EditorTab extends JPanel {
 
         textArea.setTabSize(4);
         textArea.setTabsEmulated(true);
+
+        textArea.setEditable(!readOnly);
+
+        if (readOnly) {
+            // No drag-and-drop or drop import into a standard library file.
+            textArea.setTransferHandler(null);
+        }
 
         applyTheme();
 
@@ -107,6 +120,8 @@ public class EditorTab extends JPanel {
     }
 
     public void save() throws IOException {
+        if (readOnly) return;
+
         String content = textArea.getText();
 
         Files.writeString(filePath, content);
@@ -115,7 +130,34 @@ public class EditorTab extends JPanel {
     }
 
     public boolean isDirty() {
-        return !savedContent.equals(textArea.getText());
+        return !readOnly && !savedContent.equals(textArea.getText());
+    }
+
+    public boolean isReadOnly() {
+        return readOnly;
+    }
+
+    /**
+     * Reloads the buffer from disk, keeping the caret roughly in place.
+     *
+     * @return true when the file content differed from the buffer
+     */
+    public boolean reloadFromDisk() throws IOException {
+        String content = Files.readString(filePath);
+
+        if (content.equals(textArea.getText())) {
+            savedContent = content;
+            return false;
+        }
+
+        int caret = textArea.getCaretPosition();
+
+        textArea.setText(content);
+        textArea.discardAllEdits();
+        textArea.setCaretPosition(Math.min(caret, content.length()));
+        savedContent = content;
+
+        return true;
     }
 
     public void updatePath(Path newPath) {

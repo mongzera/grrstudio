@@ -63,6 +63,7 @@ public final class GrrTsModel {
         public Object literalValue;
         public int slotInGlobal;
         public boolean isArray;
+        public boolean isHeapPointer;
         public int[] arrayDimensions;
         public Integer knownArrayLength;
         public int line;
@@ -78,8 +79,13 @@ public final class GrrTsModel {
         public boolean isParameter;
         public Integer knownArrayLength;
         public int[] arrayDimensions;
+        /** Frame slot per dimension, or -1 when the size is a compile-time
+         * constant in {@link #arrayDimensions}. Non-null for unsized array
+         * parameters whose strides arrive as hidden arguments. */
+        public int[] arrayDimensionSlots;
         public int line;
         public boolean isGlobal;
+        public boolean isHeapPointer;
         public String asmSymbolName;
 
         public LocalVariableSymbol(
@@ -136,7 +142,21 @@ public final class GrrTsModel {
         public boolean isExported;
     }
 
-    public record ParamInfo(String name, String typeName, int slotCount) {
+    /**
+     * A declared parameter. {@code hiddenDimensions} lists the dimension
+     * indices whose sizes are passed as hidden arguments at every call, so that
+     * parameters typed with unsized inner dimensions (for example
+     * {@code float[][]}) can still compute Horner strides at runtime.
+     */
+    public record ParamInfo(
+            String name,
+            String typeName,
+            int slotCount,
+            int[] hiddenDimensions
+    ) {
+        public int hiddenDimensionCount() {
+            return hiddenDimensions == null ? 0 : hiddenDimensions.length;
+        }
     }
 
     public static final class FunctionSignature {
@@ -251,7 +271,11 @@ public final class GrrTsModel {
         }
     }
 
-    public record LoopContext(String breakLabel, String continueLabel) {
+    public record LoopContext(
+            String breakLabel,
+            String continueLabel,
+            int heapScopeDepth
+    ) {
     }
 
     public record GrrTsCompilationResult(

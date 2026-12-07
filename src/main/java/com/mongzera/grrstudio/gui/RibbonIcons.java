@@ -113,12 +113,43 @@ public final class RibbonIcons {
         });
     }
 
+    public static Icon library() {
+        return new PaintedIcon(g -> {
+            g.setColor(BLUE);
+            g.draw(new RoundRectangle2D.Float(2, 3, 12, 11, 2, 2));
+
+            g.setColor(GRAY);
+            g.drawLine(8, 5, 8, 13);
+            g.drawLine(4, 6, 6, 6);
+            g.drawLine(4, 8, 6, 8);
+            g.drawLine(10, 6, 12, 6);
+            g.drawLine(10, 8, 12, 8);
+        });
+    }
+
     public static Icon reload() {
         return new PaintedIcon(g -> {
             g.setColor(GRAY);
             g.draw(new Arc2D.Float(2, 2, 12, 12, 45, 280, Arc2D.OPEN));
             g.drawLine(12, 2, 12, 6);
             g.drawLine(12, 2, 8, 2);
+        });
+    }
+
+    public static Icon restart() {
+        return new PaintedIcon(g -> {
+            g.setColor(AMBER);
+            g.draw(new Arc2D.Float(2, 2, 12, 12, 45, 280, Arc2D.OPEN));
+            g.drawLine(12, 2, 12, 6);
+            g.drawLine(12, 2, 8, 2);
+
+            g.setColor(GREEN);
+            Path2D.Float play = new Path2D.Float();
+            play.moveTo(6, 5);
+            play.lineTo(11, 8);
+            play.lineTo(6, 11);
+            play.closePath();
+            g.fill(play);
         });
     }
 

@@ -68,6 +68,7 @@ public class GrrTsCompiler extends GrrTsStatementCodeGen {
         heapAllocations = new ArrayList<>();
         subroutineLines = new LinkedHashMap<>();
         currentFile = entryFilePath;
+        entryFile = entryFilePath;
 
         filesMap = new LinkedHashMap<>();
         filesMap.putAll(GrrTsImportResolver.DEFAULT_STDLIB_MODULES);

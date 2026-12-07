@@ -7,6 +7,7 @@ import com.mongzera.grrstudio.lang.grrts.GrrTsModel.GrrTsOptions;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.HeapAllocationInfo;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.LocalSlotAllocation;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.LocalVariableSymbol;
+import com.mongzera.grrstudio.lang.grrts.GrrTsModel.ParamInfo;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.ResolvedStructDef;
 import com.mongzera.grrstudio.lang.grrts.GrrTsModel.TopLevelSymbol;
 
@@ -427,12 +428,10 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
 
         if (name == null) return null;
 
-        if (scopes.size() > 1) {
-            for (int i = scopes.size() - 1; i >= 1; i--) {
-                LocalVariableSymbol symbol = scopes.get(i).get(name);
+        for (int i = scopes.size() - 1; i >= 0; i--) {
+            LocalVariableSymbol symbol = scopes.get(i).get(name);
 
-                if (symbol != null) return symbol;
-            }
+            if (symbol != null) return symbol;
         }
 
         TopLevelSymbol top = topSymbol(name);
@@ -461,6 +460,7 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
                     top.line
             );
             symbol.isGlobal = true;
+            symbol.isHeapPointer = top.isHeapPointer;
             symbol.asmSymbolName = top.asmSymbolName;
             return symbol;
         }
@@ -511,16 +511,53 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
             }
         }
 
+        // Inner dimensions supply the Horner strides, either as compile-time
+        // constants or as hidden dimension arguments bound to frame slots.
+        boolean constantStrides = true;
+
+        if (declaredCount == indices.size()) {
+            for (int d = 1; d < indices.size(); d++) {
+                if (arrayDimensionSize(symbol, d) != null) continue;
+
+                if (arrayDimensionSlot(symbol, d) >= 0) {
+                    constantStrides = false;
+                    continue;
+                }
+
+                error(
+                        "GRR-HEAP-512",
+                        "Unknown Array Dimension Size",
+                        "Cannot compute the Horner offset for '"
+                                + symbol.name + "': the size of dimension "
+                                + d + " is unknown.",
+                        "GRRVM arrays are flat heap pointers without "
+                                + "runtime shape metadata, and no shape was "
+                                + "passed for this argument.",
+                        "Declare every inner dimension in the array type, "
+                                + "e.g. 'float[2][3]', or pass a shaped "
+                                + "array variable instead of an expression.",
+                        indices.get(d).line(),
+                        indices.get(d).column()
+                );
+
+                emitPushZero("int32", line, "invalid array index");
+                return;
+            }
+        } else {
+            constantStrides = false;
+        }
+
         boolean allLiterals = indices.stream()
                 .allMatch(index -> index instanceof IntLiteral);
 
-        if (allLiterals) {
+        if (allLiterals && constantStrides) {
             int offset = 0;
 
             for (int d = 0; d < indices.size(); d++) {
                 long value = ((IntLiteral) indices.get(d)).value();
                 Integer limit = symbol.arrayDimensions != null
                         && d < symbol.arrayDimensions.length
+                        && symbol.arrayDimensions[d] > 0
                         ? symbol.arrayDimensions[d]
                         : null;
 
@@ -555,10 +592,9 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
                 if (d == 0) {
                     offset = (int) value;
                 } else {
-                    int dimensionSize = symbol.arrayDimensions != null
-                            && d < symbol.arrayDimensions.length
-                            ? symbol.arrayDimensions[d]
-                            : 1;
+                    Integer knownSize = arrayDimensionSize(symbol, d);
+                    int dimensionSize = knownSize != null ? knownSize : 1;
+
                     offset = offset * dimensionSize + (int) value;
                 }
             }
@@ -593,12 +629,20 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
                     );
                 }
             } else {
-                int dimensionSize = symbol.arrayDimensions != null
-                        && d < symbol.arrayDimensions.length
-                        ? symbol.arrayDimensions[d]
-                        : 1;
-                emit("PUSH " + dimensionSize, line,
-                        "dim[" + d + "] width " + dimensionSize);
+                Integer knownSize = arrayDimensionSize(symbol, d);
+
+                int slot = arrayDimensionSlot(symbol, d);
+
+                if (knownSize != null) {
+                    emit("PUSH " + knownSize, line,
+                            "dim[" + d + "] width " + knownSize);
+                } else if (slot >= 0) {
+                    emit("LOAD_L " + slot, line,
+                            "dim[" + d + "] width from hidden argument");
+                } else {
+                    emit("PUSH 1", line, "fallback dim width");
+                }
+
                 emit("MUL", line, null);
 
                 String indexType = compileExpression(
@@ -628,13 +672,59 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
         emit("ADD", line, null);
     }
 
+    /**
+     * Size of one dimension, or {@code null} when the declared array type did
+     * not record it.
+     */
+    private int arrayDimensionSlot(
+            LocalVariableSymbol symbol,
+            int dimension
+    ) {
+        if (symbol.arrayDimensionSlots == null
+                || dimension < 0
+                || dimension >= symbol.arrayDimensionSlots.length) {
+            return -1;
+        }
+
+        return symbol.arrayDimensionSlots[dimension];
+    }
+
+    private Integer arrayDimensionSize(
+            LocalVariableSymbol symbol,
+            int dimension
+    ) {
+        if (symbol.arrayDimensions == null
+                || dimension < 0
+                || dimension >= symbol.arrayDimensions.length) {
+            return null;
+        }
+
+        int size = symbol.arrayDimensions[dimension];
+        return size > 0 ? size : null;
+    }
+
     private void loadArrayBase(LocalVariableSymbol symbol, int line) {
         if (symbol.isGlobal && symbol.asmSymbolName != null) {
-            emit("PUSH_ADDR " + symbol.asmSymbolName, line,
-                    "push global array addr " + symbol.name);
+            if (symbol.isHeapPointer) {
+                emit("LOAD " + symbol.asmSymbolName, line,
+                        "load global heap ref " + symbol.name);
+            } else {
+                emit("PUSH_ADDR " + symbol.asmSymbolName, line,
+                        "push global array addr " + symbol.name);
+            }
         } else {
             emit("LOAD_L " + symbol.baseSlot, line,
                     "load array ref " + symbol.name);
+        }
+    }
+
+    private void emitGlobalArrayBase(TopLevelSymbol top, int line) {
+        if (top.isHeapPointer) {
+            emit("LOAD " + top.asmSymbolName, line,
+                    "load global heap ref " + top.asmSymbolName);
+        } else {
+            emit("PUSH_ADDR " + top.asmSymbolName, line,
+                    "push global array addr " + top.asmSymbolName);
         }
     }
 
@@ -883,11 +973,7 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
                 checkPrivateAccess(top, identifier.name(), identifier);
 
                 if (isArrayType(top.typeName)) {
-                    emit(
-                            "PUSH_ADDR " + top.asmSymbolName,
-                            identifier.line(),
-                            "push global array addr " + top.asmSymbolName
-                    );
+                    emitGlobalArrayBase(top, identifier.line());
                 } else {
                     emit(
                             "LOAD " + top.asmSymbolName,
@@ -926,12 +1012,7 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
                     checkPrivateAccess(top, candidate, member);
 
                     if (isArrayType(top.typeName)) {
-                        emit(
-                                "PUSH_ADDR " + top.asmSymbolName,
-                                member.line(),
-                                "push global array addr "
-                                        + top.asmSymbolName
-                        );
+                        emitGlobalArrayBase(top, member.line());
                     } else {
                         emit(
                                 "LOAD " + top.asmSymbolName,
@@ -1645,8 +1726,104 @@ public class GrrTsExpressionCodeGen extends GrrTsMemoryLayout {
             validateLiteralBounds(param.typeName(), argument);
         }
 
+        // Unsized inner dimensions are passed after the declared arguments, in
+        // the order the callee binds them (dimension ascending, parameter
+        // order).
+        for (int i = 0; i < count; i++) {
+            ParamInfo param = function.params.get(i);
+
+            if (param.hiddenDimensionCount() == 0) continue;
+
+            emitHiddenDimensionArguments(expr.args().get(i), param);
+        }
+
         emit("CALL " + function.asmSubroutineName, expr.line(),
                 "invoke subroutine ::" + function.asmSubroutineName);
         return function.returnType;
+    }
+
+    /**
+     * Pushes the runtime size of every unsized dimension of an array
+     * argument. The callee stores them in hidden frame slots and uses them as
+     * Horner strides.
+     */
+    private void emitHiddenDimensionArguments(
+            Expr argument,
+            ParamInfo param
+    ) {
+        LocalVariableSymbol symbol = null;
+        int[] literalDimensions = null;
+
+        if (argument instanceof Identifier identifier) {
+            symbol = resolveArraySymbol(identifier);
+        } else if (argument instanceof ArrayLiteral literal) {
+            literalDimensions = inferArrayDimensions(literal).stream()
+                    .mapToInt(Integer::intValue)
+                    .toArray();
+        }
+
+        if (symbol == null && literalDimensions == null) {
+            error(
+                    "GRR-HEAP-514",
+                    "Array Argument Has No Known Shape",
+                    "Cannot pass an unsized array argument to '"
+                            + param.name() + "' because its dimensions are "
+                            + "not known at the call site.",
+                    "The callee needs the inner dimension sizes to compute "
+                            + "Horner offsets, and this expression is not a "
+                            + "shaped array variable or literal.",
+                    "Pass a variable declared with a literal shape (for "
+                            + "example 'let g: float[][] = [[...]]') or an "
+                            + "array literal.",
+                    argument.line(),
+                    argument.column()
+            );
+
+            for (int i = 0; i < param.hiddenDimensionCount(); i++) {
+                emitPushZero("int32", argument.line(), null);
+            }
+
+            return;
+        }
+
+        for (int dimension : param.hiddenDimensions()) {
+            Integer size = symbol == null
+                    ? null
+                    : arrayDimensionSize(symbol, dimension);
+            int slot = symbol == null
+                    ? -1
+                    : arrayDimensionSlot(symbol, dimension);
+
+            if (size == null && slot < 0 && literalDimensions != null
+                    && dimension < literalDimensions.length
+                    && literalDimensions[dimension] > 0) {
+                size = literalDimensions[dimension];
+            }
+
+            if (size != null) {
+                emit("PUSH " + size, argument.line(),
+                        "pass dimension " + dimension + " size " + size);
+            } else if (slot >= 0) {
+                emit("LOAD_L " + slot, argument.line(),
+                        "pass dimension " + dimension
+                                + " size from hidden argument");
+            } else {
+                error(
+                        "GRR-HEAP-512",
+                        "Unknown Array Dimension Size",
+                        "Cannot pass dimension " + dimension + " of '"
+                                + param.name() + "': its size is unknown at "
+                                + "the call site.",
+                        "The callee uses that size as a Horner stride, but "
+                                + "the argument's declared type does not "
+                                + "record it.",
+                        "Declare the argument with a literal initializer or "
+                                + "with inner dimension sizes.",
+                        argument.line(),
+                        argument.column()
+                );
+                emitPushZero("int32", argument.line(), null);
+            }
+        }
     }
 }

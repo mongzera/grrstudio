@@ -46,6 +46,43 @@ public class GrrTsTypeSystem extends GrrTsState {
         return ARRAY_SUFFIX.matcher(typeName).replaceFirst("");
     }
 
+    /**
+     * Dimensions whose sizes must be passed as hidden arguments because the
+     * parameter's type does not record them (dimesion 0 has no stride and is
+     * never passed). Fully sized types return an empty array.
+     */
+    protected int[] hiddenArrayDimensions(FunctionParam param) {
+        int brackets = getArrayDimensionsCount(param.typeName());
+
+        if (brackets <= 1) {
+            return new int[0];
+        }
+
+        List<Integer> hidden = new ArrayList<>();
+        List<Expr> declared = param.arrayDimensions();
+
+        if (declared == null || declared.isEmpty()
+                || declared.size() != brackets) {
+            for (int d = 1; d < brackets; d++) {
+                hidden.add(d);
+            }
+        } else {
+            for (int d = 1; d < brackets; d++) {
+                if (!(declared.get(d) instanceof IntLiteral)) {
+                    hidden.add(d);
+                }
+            }
+        }
+
+        int[] result = new int[hidden.size()];
+
+        for (int i = 0; i < result.length; i++) {
+            result[i] = hidden.get(i);
+        }
+
+        return result;
+    }
+
     protected int getArrayDimensionsCount(String typeName) {
         Matcher matcher = Pattern.compile("\\[\\]").matcher(typeName);
         int count = 0;
@@ -508,7 +545,8 @@ public class GrrTsTypeSystem extends GrrTsState {
                 params.add(new ParamInfo(
                         param.name(),
                         param.typeName(),
-                        getTypeSlotCount(param.typeName())
+                        getTypeSlotCount(param.typeName()),
+                        hiddenArrayDimensions(param)
                 ));
             }
 

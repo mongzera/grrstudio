@@ -5,6 +5,7 @@ import com.fazecast.jSerialComm.SerialPortTimeoutException;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Optional;
@@ -129,6 +130,34 @@ public final class Rp2040Connection {
     /** Receives UART output while a device is connected. */
     public void setOnData(Consumer<String> listener) {
         onData = listener != null ? listener : chunk -> {};
+    }
+
+    /**
+     * Sends a GHP v1 control command over the currently open port.
+     *
+     * @param code one of {@link GrrRestarter#GHP_CODE_RESTART} or
+     *             {@link GrrRestarter#GHP_CODE_REEXECUTE}
+     */
+    public synchronized void sendControlCommand(int code) throws IOException {
+        if (!isConnected() || port == null) {
+            throw new IOException("no device connected");
+        }
+
+        byte[] frame = GrrRestarter.buildFrame(code);
+
+        OutputStream out = port.getOutputStream();
+        out.write(frame);
+        out.flush();
+    }
+
+    /** Asks the device to stop and re-run the program stored in flash. */
+    public synchronized void restart() throws IOException {
+        sendControlCommand(GrrRestarter.GHP_CODE_RESTART);
+    }
+
+    /** Asks the device to execute the stored program now. */
+    public synchronized void reexecute() throws IOException {
+        sendControlCommand(GrrRestarter.GHP_CODE_REEXECUTE);
     }
 
     /** First available serial port that identifies as an RP2040 board. */

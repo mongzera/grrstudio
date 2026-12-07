@@ -45,7 +45,15 @@ if (result.success()) {
    local frame slots and records heap references and allocation metadata.
 6. **Code generation** — `GrrTsExpressionCodeGen` and
    `GrrTsStatementCodeGen` lower declarations, expressions, control flow,
-   arrays, structs, and calls to GRR instructions.
+   arrays, structs, and calls to GRR instructions. Array data sections are
+   module-qualified: `const` arrays become static data in `:=_const_<module>`
+   (`:=_const_data` for the entry file), and mutable arrays with a literal or
+   missing initializer become writable static data in `:=<module>` (`:=_data`
+   for the entry file), addressed with `PUSH_ADDR`. Arrays initialized by a
+   call, `new`, or another variable use
+   a frame slot in the declaring scope (`::_global` included) so the caller owns
+   the returned pointer. Local heap arrays are `H_ALLOC`-ed and `H_FREE`-d when
+   their declaring scope exits unless returned; `::_global` frees before `HALT`.
 7. **Result assembly** — `GrrTsCompiler.buildResult` emits global data
    sections, `::_global`, and user subroutines, then joins the assembly text.
 
@@ -64,13 +72,15 @@ if (result.success()) {
 | `GrrTsExpressionCodeGen` | Expressions, addresses, calls |
 | `GrrTsStatementCodeGen` | Globals, functions, control flow |
 | `GrrTsCompiler` | Entry point, module linking, result building |
-| `GrrTsProject` | Loads project sources and defines output paths |
+| `GrrTsProject` | Loads project sources (plus bundled stdlib) and defines output paths |
 
 ## Notes and limitations
 
-- The web compiler's separate `stdlibModules` file was not supplied; the Java
-  port uses an empty default stdlib. Imported stdlib files can still be passed
-  explicitly or placed in the project.
+- `GrrTsImportResolver.DEFAULT_STDLIB_MODULES` is empty. `GrrTsProject`
+  injects the bundled `std/<file>.grrts` modules into the files map instead, so
+  projects get them automatically while a same-named project file takes
+  precedence. Callers that drive the compiler directly can pass additional
+  stdlib files through the fourth `compile` argument.
 - The port preserves the supplied compiler's type rules, including its
   `isIntegerType` set and visibility rules.
 - The bundled assembler does not implement `char`, `double`, or 64-bit

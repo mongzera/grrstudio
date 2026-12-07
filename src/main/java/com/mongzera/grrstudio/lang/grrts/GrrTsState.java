@@ -33,11 +33,13 @@ public class GrrTsState {
 
     protected Map<String, String> filesMap = new LinkedHashMap<>();
     protected String currentFile = "src/main.grrts";
+    protected String entryFile = "src/main.grrts";
     protected String currentSubroutine = "_global";
     protected String currentReturnType = "void";
     protected int nextLocalSlot;
     protected int nextByteOffset;
     protected List<Map<String, LocalVariableSymbol>> scopes = new ArrayList<>();
+    protected List<List<LocalVariableSymbol>> heapArrayScopes = new ArrayList<>();
     protected Map<String, TopLevelSymbol> topLevelSymbols =
             new LinkedHashMap<>();
     protected List<GlobalDataDeclaration> globalDataDeclarations =
@@ -237,12 +239,75 @@ public class GrrTsState {
 
     protected void pushScope() {
         scopes.add(new LinkedHashMap<>());
+        heapArrayScopes.add(new ArrayList<>());
     }
 
     protected void popScope() {
+        if (!heapArrayScopes.isEmpty()) {
+            emitHeapFrees(
+                    heapArrayScopes.remove(heapArrayScopes.size() - 1),
+                    null
+            );
+        }
+
         if (!scopes.isEmpty()) {
             scopes.remove(scopes.size() - 1);
         }
+    }
+
+    protected void registerHeapArray(LocalVariableSymbol symbol) {
+        if (heapArrayScopes.isEmpty()) return;
+        heapArrayScopes.get(heapArrayScopes.size() - 1).add(symbol);
+    }
+
+    protected void emitHeapFrees(
+            List<LocalVariableSymbol> arrays,
+            LocalVariableSymbol skip
+    ) {
+        for (int i = arrays.size() - 1; i >= 0; i--) {
+            LocalVariableSymbol symbol = arrays.get(i);
+
+            if (symbol == skip || !symbol.isHeapPointer) continue;
+
+            emit("LOAD_L " + symbol.baseSlot, symbol.line,
+                    "load heap ref " + symbol.name);
+            emit("H_FREE", symbol.line,
+                    "free local array " + symbol.name);
+        }
+    }
+
+    /**
+     * Frees every heap array still live in the current scope chain, innermost
+     * scope first, except the array being returned.
+     */
+    protected void emitLiveHeapFrees(LocalVariableSymbol skip) {
+        for (int i = heapArrayScopes.size() - 1; i >= 0; i--) {
+            emitHeapFrees(heapArrayScopes.get(i), skip);
+        }
+    }
+
+    /**
+     * Frees heap arrays declared by scopes nested inside the loop body, used
+     * when break/continue jumps past those scopes' normal exit cleanup.
+     */
+    protected void emitHeapFreesAboveScopeDepth(int depth) {
+        for (int i = heapArrayScopes.size() - 1; i >= depth; i--) {
+            emitHeapFrees(heapArrayScopes.get(i), null);
+        }
+    }
+
+    protected void flushCurrentScopeHeapFrees() {
+        if (heapArrayScopes.isEmpty()) return;
+        emitHeapFrees(
+                heapArrayScopes.get(heapArrayScopes.size() - 1),
+                null
+        );
+        heapArrayScopes.get(heapArrayScopes.size() - 1).clear();
+    }
+
+    protected void discardCurrentScopeHeapArrays() {
+        if (heapArrayScopes.isEmpty()) return;
+        heapArrayScopes.get(heapArrayScopes.size() - 1).clear();
     }
 
     protected LocalVariableSymbol lookupVariable(String name) {

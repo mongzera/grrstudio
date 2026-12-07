@@ -445,6 +445,9 @@ public class Explorer extends JPanel {
             return;
         }
 
+        Path path = node.getFilePath();
+        boolean hasContents = hasContents(path);
+
         int result = JOptionPane.showConfirmDialog(
                 this,
                 "Delete " + node + "?",
@@ -457,19 +460,57 @@ public class Explorer extends JPanel {
             return;
         }
 
-        try {
-            Path path = node.getFilePath();
+        if (hasContents) {
+            int contents = JOptionPane.showConfirmDialog(
+                    this,
+                    "This folder contains files.\n"
+                            + "Delete all of its contents as well?",
+                    "Confirm Recursive Delete",
+                    JOptionPane.YES_NO_OPTION,
+                    JOptionPane.WARNING_MESSAGE
+            );
 
-            Files.delete(path);
+            if (contents != JOptionPane.YES_OPTION) {
+                return;
+            }
+        }
+
+        try {
+            if (hasContents) {
+                deleteRecursively(path);
+            } else {
+                Files.delete(path);
+            }
 
             refreshDirectory(path.getParent());
-
-        } catch (DirectoryNotEmptyException e) {
-            showError("Directory is not empty.");
 
         } catch (IOException e) {
             showError(e.getMessage());
         }
+    }
+
+    private static boolean hasContents(Path path) {
+        if (Files.isSymbolicLink(path) || !Files.isDirectory(path)) {
+            return false;
+        }
+
+        try (Stream<Path> children = Files.list(path)) {
+            return children.findAny().isPresent();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static void deleteRecursively(Path path) throws IOException {
+        if (!Files.isSymbolicLink(path) && Files.isDirectory(path)) {
+            try (Stream<Path> children = Files.list(path)) {
+                for (Path child : children.toList()) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+
+        Files.delete(path);
     }
 
     // ==========================

@@ -1,5 +1,7 @@
 package com.mongzera.grrstudio.gui.editor;
 
+import com.mongzera.grrstudio.stdlib.StandardLibrary;
+
 import javax.swing.*;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
@@ -7,6 +9,7 @@ import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.awt.event.*;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -20,6 +23,8 @@ public class Editor extends JPanel {
     private final Map<Path, EditorTab> openFiles =
             new HashMap<>();
 
+    private final Timer externalChangeTimer;
+
     public Editor() {
         super(new BorderLayout());
 
@@ -31,35 +36,93 @@ public class Editor extends JPanel {
         add(tabs, BorderLayout.CENTER);
 
         registerKeyBindings();
+
+        externalChangeTimer = new Timer(1500, e -> reloadChangedFiles());
+        externalChangeTimer.start();
     }
 
     public void openFile(Path path) {
+        // Standard library copies are never editable, even when opened
+        // through the file chooser.
+        if (StandardLibrary.isBundledSource(path)) {
+            openReadOnly(path);
+            return;
+        }
+
         try {
             path = path.toRealPath();
 
-            // Prevent duplicate tabs
+            // Prevent duplicate tabs, but pick up changes written by
+            // another program while the tab was open.
             if (openFiles.containsKey(path)) {
-                tabs.setSelectedComponent(
-                        openFiles.get(path)
-                );
+                EditorTab open = openFiles.get(path);
+
+                reloadTab(open);
+                tabs.setSelectedComponent(open);
                 return;
             }
 
-            EditorTab tab = new EditorTab(path);
-
-            openFiles.put(path, tab);
-
-            tabs.addTab(tab.getFileName(), tab);
-            tabs.setSelectedComponent(tab);
-
-            registerDocumentListener(tab);
-            createTabHeader(tab);
-
-            tab.getTextArea().requestFocusInWindow();
+            addTab(new EditorTab(path));
 
         } catch (IOException e) {
             showError(e);
         }
+    }
+
+    /**
+     * Opens a bundled standard library file. The tab cannot be edited or
+     * saved, and nothing is written back to the resource.
+     */
+    public void openReadOnly(Path path) {
+        openReadOnly(path, 0);
+    }
+
+    /**
+     * Opens a read-only file and, when {@code line} is positive, moves the
+     * caret to that 1-based line.
+     */
+    public void openReadOnly(Path path, int line) {
+        try {
+            path = path.toRealPath();
+
+            EditorTab tab = openFiles.get(path);
+
+            if (tab == null) {
+                tab = new EditorTab(path, true);
+                addTab(tab);
+            } else {
+                tabs.setSelectedComponent(tab);
+            }
+
+            if (line > 0) {
+                var area = tab.getTextArea();
+                int target = Math.min(line - 1, area.getLineCount() - 1);
+
+                if (target >= 0) {
+                    area.setCaretPosition(target == 0
+                            ? 0
+                            : area.getLineStartOffset(target));
+                }
+            }
+
+            tab.getTextArea().requestFocusInWindow();
+
+        } catch (IOException | javax.swing.text.BadLocationException e) {
+            showError(e);
+        }
+    }
+
+    private void addTab(EditorTab tab) {
+        openFiles.put(tab.getFilePath(), tab);
+
+        tabs.addTab(tab.getFileName(), tab);
+        tabs.setSelectedComponent(tab);
+
+        registerDocumentListener(tab);
+        createTabHeader(tab);
+        updateTabTitle(tab);
+
+        tab.getTextArea().requestFocusInWindow();
     }
 
     public void saveCurrentFile() {
@@ -71,6 +134,8 @@ public class Editor extends JPanel {
     }
 
     public void saveFile(EditorTab tab) {
+        if (tab.isReadOnly()) return;
+
         try {
             tab.save();
             updateTabTitle(tab);
@@ -161,6 +226,28 @@ public class Editor extends JPanel {
         }
     }
 
+    private void reloadChangedFiles() {
+        for (EditorTab tab : new ArrayList<>(openFiles.values())) {
+            reloadTab(tab);
+        }
+    }
+
+    /**
+     * Re-reads a tab's file when it changed on disk. Unsaved edits are never
+     * discarded: a dirty tab keeps its buffer until the user saves or reverts.
+     */
+    private void reloadTab(EditorTab tab) {
+        if (tab.isDirty()) return;
+
+        try {
+            if (tab.reloadFromDisk()) {
+                updateTabTitle(tab);
+            }
+        } catch (IOException e) {
+            // File removed or unreadable; keep showing the current buffer.
+        }
+    }
+
     private void registerDocumentListener(EditorTab tab) {
         tab.getTextArea().getDocument()
                 .addDocumentListener(new DocumentListener() {
@@ -188,6 +275,10 @@ public class Editor extends JPanel {
         if (index == -1) return;
 
         String title = tab.getFileName();
+
+        if (tab.isReadOnly()) {
+            title += " [read-only]";
+        }
 
         if (tab.isDirty()) {
             title += " *";
