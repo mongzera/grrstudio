@@ -1,0 +1,56 @@
+/**
+ * GRRVM Standard Library: Native & Scalar Math Operations
+ *
+ * Supplied with the project and carried over from the previous
+ * editor/compiler. The native symbol names below match that runtime
+ * and are authoritative; do not rename them here.
+ */
+
+// Fast Host Native Arithmetic Bindings
+export native function nativeAdd(a: float, b: float): float {
+  native "native_add";
+}
+
+export native function nativeSub(a: float, b: float): float {
+  native "native_sub";
+}
+
+export native function nativeMul(a: float, b: float): float {
+  native "native_mul";
+}
+
+export native function nativeDiv(a: float, b: float): float {
+  native "native_div";
+}
+
+// Scalar Integer Math Helpers
+export function abs(n: int32): int32 {
+  if (n < 0) {
+    return -n;
+  }
+  return n;
+}
+
+export function max(a: int32, b: int32): int32 {
+  if (a > b) {
+    return a;
+  }
+  return b;
+}
+
+export function min(a: int32, b: int32): int32 {
+  if (a < b) {
+    return a;
+  }
+  return b;
+}
+
+export function clamp(val: int32, low: int32, high: int32): int32 {
+  if (val < low) {
+    return low;
+  }
+  if (val > high) {
+    return high;
+  }
+  return val;
+}

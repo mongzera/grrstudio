@@ -1,0 +1,20 @@
+/**
+ * GRRVM Standard Library: Heap Memory & Array Operations
+ *
+ * Supplied with the project and carried over from the previous
+ * editor/compiler. The native symbol names below match that runtime
+ * and are authoritative; do not rename them here.
+ */
+
+// Native Host Heap Dump
+export native function dumpHeapFile(): void {
+  native "dump_heap_file";
+}
+
+export native function heapCompact(): void {
+  native "heap_compact";
+}
+
+export native function heapValidate(): uint8 {
+  native "heap_validate";
+}

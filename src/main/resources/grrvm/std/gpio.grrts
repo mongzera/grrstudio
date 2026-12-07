@@ -1,0 +1,39 @@
+/**
+ * GRRVM Standard Library: std/gpio
+ *
+ * Supplied with the project and carried over from the previous
+ * editor/compiler. The native symbol names below match that runtime
+ * and are authoritative; do not rename them here.
+ */
+
+export const PULL_DOWN: uint8 = 0;
+export const PULL_UP: uint8 = 1;
+
+export const INPUT: uint8 = 0;
+export const OUTPUT: uint8 = 1;
+
+export const READ_MODE: uint8 = 0;
+export const WRITE_MODE: uint8 = 1;
+
+// Host native function bindings
+export native function init(pin: uint8, mode: uint8, pull: uint8): void {
+  native "gpio_init";
+}
+
+export native function read(pin: uint8): uint8 {
+  native "gpio_read";
+}
+
+export native function write(pin: uint8, state: uint8): void {
+  native "gpio_write";
+}
+
+export native function timer(): uint32 {
+  native "timer_us";
+}
+
+export function delay(ms: uint32): void {
+  let initial: uint32 = timer();
+
+  while ((timer() - initial) <= ms * 1000) {}
+}

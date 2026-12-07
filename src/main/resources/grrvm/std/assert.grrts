@@ -1,0 +1,23 @@
+/**
+ * GRRVM Standard Library: Assertions & Panic Diagnostics
+ *
+ * Supplied with the project and carried over from the previous
+ * editor/compiler. The native symbol names below match that runtime
+ * and are authoritative; do not rename them here.
+ */
+
+export native function panic(code: int32): void {
+  native "panic";
+}
+
+export function assertTrue(condition: boolean): void {
+  if (!condition) {
+    panic(1);
+  }
+}
+
+export function assertEqual(actual: int32, expected: int32): void {
+  if (actual != expected) {
+    panic(2);
+  }
+}

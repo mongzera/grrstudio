@@ -1,0 +1,28 @@
+/**
+ * GRRVM Standard Library: Garbage Collection & Runtime Telemetry
+ *
+ * Supplied with the project and carried over from the previous
+ * editor/compiler. The native symbol names below match that runtime
+ * and are authoritative; do not rename them here.
+ */
+
+// Host native bindings for heap telemetry & GC control
+export native function dumpHeapFile(): void {
+  native "dump_heap_file";
+}
+
+export native function setGcRuntimeTelemetryFlag(flag: uint8): void {
+  native "set_gc_runtime_telemetry_flag";
+}
+
+export native function setGcRuntimeFlag(flag: uint8): void {
+  native "set_gc_runtime_flag";
+}
+
+export native function gcCollect(): void {
+  native "gc_collect";
+}
+
+export native function gcGetHeapUsed(): int32 {
+  native "gc_get_heap_used";
+}
